@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CodeGraph Visualizer</title>
+    <script src="https://sql.js.org/dist/sql-wasm.js"></script>
+    <script src="https://unpkg.com/force-graph"></script>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background-color: #0d1117;
+            color: #c9d1d9;
+            overflow: hidden;
+            display: flex;
+            flex-direction: column;
+            height: 100vh;
+        }
+        header {
+            padding: 1rem;
+            background-color: #161b22;
+            border-bottom: 1px solid #30363d;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            z-index: 10;
+        }
+        .title {
+            font-size: 1.2rem;
+            font-weight: bold;
+            color: #58a6ff;
+        }
+        .controls {
+            display: flex;
+            gap: 1rem;
+            align-items: center;
+        }
+        #file-input {
+            display: none;
+        }
+        .btn {
+            background-color: #238636;
+            color: white;
+            border: none;
+            padding: 0.5rem 1rem;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 0.9rem;
+            transition: background-color 0.2s;
+        }
+        .btn:hover {
+            background-color: #2ea043;
+        }
+        .btn-secondary {
+            background-color: #21262d;
+            border: 1px solid #30363d;
+        }
+        .btn-secondary:hover {
+            background-color: #30363d;
+            border-color: #8b949e;
+        }
+        #graph-container {
+            flex-grow: 1;
+            width: 100%;
+        }
+        #status {
+            font-size: 0.8rem;
+            color: #8b949e;
+        }
+        .info-panel {
+            position: absolute;
+            bottom: 1rem;
+            left: 1rem;
+            background: rgba(22, 27, 34, 0.9);
+            border: 1px solid #30363d;
+            padding: 1rem;
+            border-radius: 6px;
+            max-width: 300px;
+            pointer-events: none;
+            display: none;
+        }
+        .info-panel h3 {
+            margin-top: 0;
+            color: #58a6ff;
+            font-size: 1rem;
+        }
+        .info-panel p {
+            margin: 0.5rem 0;
+            font-size: 0.85rem;
+        }
+        .legend {
+            position: absolute;
+            top: 5rem;
+            right: 1rem;
+            background: rgba(22, 27, 34, 0.9);
+            border: 1px solid #30363d;
+            padding: 0.5rem;
+            border-radius: 6px;
+            font-size: 0.8rem;
+        }
+        .legend-item {
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+            margin: 0.2rem 0;
+        }
+        .color-box {
+            width: 12px;
+            height: 12px;
+            border-radius: 2px;
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <div class="title">CodeGraph Visualizer</div>
+        <div class="controls">
+            <span id="status">Select a codegraph.db file to begin</span>
+            <label for="file-input" class="btn">Open Database</label>
+            <input type="file" id="file-input" accept=".db,.sqlite">
+        </div>
+    </header>
+
+    <div id="graph-container"></div>
+
+    <div id="info-panel" class="info-panel">
+        <h3 id="node-name">Node Name</h3>
+        <p><strong>Kind:</strong> <span id="node-kind">-</span></p>
+        <p><strong>File:</strong> <span id="node-file">-</span></p>
+        <p><strong>Location:</strong> Line <span id="node-line">-</span></p>
+    </div>
+
+    <div id="legend" class="legend" style="display: none;">
+        <strong>Kinds</strong>
+        <div id="legend-items"></div>
+    </div>
+
+    <script>
+        let db = null;
+        let Graph = null;
+        let config = {
+            wasmPath: 'https://sql.js.org/dist/sql-wasm.wasm'
+        };
+
+        const statusEl = document.getElementById('status');
+        const fileInput = document.getElementById('file-input');
+        const infoPanel = document.getElementById('info-panel');
+        const legendEl = document.getElementById('legend');
+        const legendItems = document.getElementById('legend-items');
+
+        // Initialize SQL.js
+        const sqlPromise = initSqlJs({
+            locateFile: file => config.wasmPath
+        });
+
+        fileInput.addEventListener('change', async (e) => {
+            const file = e.target.files[0];
+            if (!file) return;
+
+            statusEl.textContent = `Loading ${file.name}...`;
+
+            try {
+                const SQL = await sqlPromise;
+                const buffer = await file.arrayBuffer();
+                db = new SQL.Database(new Uint8Array(buffer));
+
+                statusEl.textContent = `Analyzing ${file.name}...`;
+                await visualize();
+            } catch (err) {
+                console.error(err);
+                statusEl.textContent = `Error: ${err.message}`;
+            }
+        });
+
+        async function visualize() {
+            if (!db) return;
+
+            // Analyze schema to find tables and columns
+            const tablesResult = db.exec("SELECT name FROM sqlite_master WHERE type='table'");
+            if (tablesResult.length === 0) {
+                statusEl.textContent = "Error: No tables found in database";
+                return;
+            }
+            const tables = tablesResult[0].values.map(v => v[0]);
+
+            if (!tables.includes('nodes') || !tables.includes('edges')) {
+                statusEl.textContent = "Error: Database does not contain 'nodes' and 'edges' tables";
+                return;
+            }
+
+            // Fetch nodes
+            statusEl.textContent = "Fetching nodes...";
+            const nodesResult = db.exec("SELECT id, name, kind, file_path, start_line FROM nodes LIMIT 5000");
+            const nodes = nodesResult[0].values.map(v => ({
+                id: v[0],
+                name: v[1],
+                kind: v[2],
+                file_path: v[3],
+                start_line: v[4]
+            }));
+
+            // Fetch edges
+            statusEl.textContent = "Fetching edges...";
+            const edgesResult = db.exec("SELECT source, target, kind FROM edges WHERE source IN (SELECT id FROM nodes) AND target IN (SELECT id FROM nodes) LIMIT 10000");
+            const links = edgesResult.length > 0 ? edgesResult[0].values.map(v => ({
+                source: v[0],
+                target: v[1],
+                kind: v[2]
+            })) : [];
+
+            // Group by kind for coloring
+            const kinds = [...new Set(nodes.map(n => n.kind))];
+            const colors = [
+                '#58a6ff', '#7ee787', '#d2a8ff', '#ffa657', '#ff7b72',
+                '#a5d6ff', '#aff5b4', '#e1ccff', '#ffdfb6', '#f85149'
+            ];
+            const kindColors = {};
+            kinds.forEach((kind, i) => {
+                kindColors[kind] = colors[i % colors.length];
+            });
+
+            // Update legend
+            legendItems.innerHTML = '';
+            kinds.forEach(kind => {
+                const item = document.createElement('div');
+                item.className = 'legend-item';
+                item.innerHTML = `
+                    <div class="color-box" style="background: ${kindColors[kind]}"></div>
+                    <span>${kind}</span>
+                `;
+                legendItems.appendChild(item);
+            });
+            legendEl.style.display = 'block';
+
+            // Initialize Force Graph
+            statusEl.textContent = `Rendering ${nodes.length} nodes and ${links.length} edges...`;
+
+            const container = document.getElementById('graph-container');
+            container.innerHTML = ''; // Clear previous graph
+
+            Graph = ForceGraph()(container)
+                .graphData({ nodes, links })
+                .nodeId('id')
+                .nodeLabel(n => `${n.name} (${n.kind})`)
+                .nodeColor(n => kindColors[n.kind])
+                .nodeRelSize(6)
+                .linkDirectionalArrowLength(4)
+                .linkDirectionalArrowRelPos(1)
+                .onNodeHover(node => {
+                    if (node) {
+                        document.getElementById('node-name').textContent = node.name;
+                        document.getElementById('node-kind').textContent = node.kind;
+                        document.getElementById('node-file').textContent = node.file_path;
+                        document.getElementById('node-line').textContent = node.start_line;
+                        infoPanel.style.display = 'block';
+                    } else {
+                        infoPanel.style.display = 'none';
+                    }
+                })
+                .onNodeClick(node => {
+                    Graph.centerAt(node.x, node.y, 1000);
+                    Graph.zoom(2, 1000);
+                });
+
+            statusEl.textContent = `Visualizing: ${nodes.length} nodes, ${links.length} edges`;
+        }
+    </script>
+</body>
+</html>
